@@ -3,7 +3,7 @@ import "server-only";
 import { and, asc, count, desc, eq, gt, gte, inArray, lte, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { cards, decks, noteMedia, notes, reviews, type Deck } from "@/db/schema";
-import { endOfStudyDay, startOfStudyDay } from "@/lib/day";
+import { endOfStudyDay, startOfStudyDay, studyDayKey } from "@/lib/day";
 import { noteMediaMaps } from "@/lib/media/store";
 import { emptyMediaMap, type AttachedMedia, type NoteMediaMap } from "@/lib/media/types";
 import { formatInterval, State } from "@/lib/scheduler";
@@ -248,22 +248,96 @@ export function buildQueue(
     counts.learningDue,
   );
   const review = pick(and(base, eq(cards.state, State.Review)), counts.reviewDue);
-  const fresh = pick(
-    and(
-      eq(cards.userId, userId),
-      eq(cards.deckId, deck.id),
-      eq(cards.suspended, false),
-      eq(cards.state, State.New),
-    ),
-    counts.newDue,
-    asc(cards.id),
-  );
+  const fresh = pickNewCards(userId, deck.id, counts.newDue, now);
 
   const rows = interleave([...learning, ...review], fresh);
 
   // One query for the whole queue rather than one per card.
   const media = noteMediaMaps(rows.map((row) => row.note.id));
   return rows.map((row) => toSessionCard(row, media[row.note.id]));
+}
+
+/**
+ * Picks today's new cards at random rather than in import order. Imported
+ * decks are usually grouped by topic, so taking the lowest ids served a whole
+ * category at a time.
+ *
+ * The shuffle is seeded by user, deck and study day: reloading the page keeps
+ * the same words, and tomorrow brings a different draw. A note's second card
+ * (the reverse) is only used once every other note has had a turn, so a word
+ * and its reverse do not land on the same day.
+ */
+function pickNewCards(userId: number, deckId: number, limit: number, now: Date) {
+  if (limit <= 0) return [];
+
+  const candidates = db
+    .select({ id: cards.id, noteId: cards.noteId })
+    .from(cards)
+    .where(
+      and(
+        eq(cards.userId, userId),
+        eq(cards.deckId, deckId),
+        eq(cards.suspended, false),
+        eq(cards.state, State.New),
+      ),
+    )
+    .orderBy(asc(cards.id))
+    .all();
+
+  const shuffled = seededShuffle(
+    candidates,
+    hashString(`${userId}:${deckId}:${studyDayKey(now)}`),
+  );
+
+  const seenNotes = new Set<number>();
+  const firsts: number[] = [];
+  const siblings: number[] = [];
+  for (const card of shuffled) {
+    if (seenNotes.has(card.noteId)) siblings.push(card.id);
+    else {
+      seenNotes.add(card.noteId);
+      firsts.push(card.id);
+    }
+  }
+  const ids = [...firsts, ...siblings].slice(0, limit);
+
+  const rows = db
+    .select({ card: cards, note: notes })
+    .from(cards)
+    .innerJoin(notes, eq(cards.noteId, notes.id))
+    .where(inArray(cards.id, ids))
+    .all();
+
+  const rank = new Map(ids.map((id, i) => [id, i]));
+  return rows.sort((a, b) => rank.get(a.card.id)! - rank.get(b.card.id)!);
+}
+
+/** FNV-1a: a small, stable 32-bit hash for seeding the shuffle. */
+function hashString(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/** Fisher-Yates driven by mulberry32, so the same seed gives the same order. */
+function seededShuffle<T>(items: T[], seed: number): T[] {
+  const out = [...items];
+  let state = seed;
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(next() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }
 
 /** Spreads `extra` evenly through `main` while preserving both orders. */
